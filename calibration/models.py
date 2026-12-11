@@ -1,4 +1,4 @@
-"""Models for station-scoped calibration history.
+"""Models for station-scoped calibration history and physical instruments.
 
 The managed history itself lives in django-reversion's ``Revision`` and
 ``Version`` tables: every calibration submission (including a group restore)
@@ -10,13 +10,25 @@ below add a *station-local* revision number on top of the reversion history:
 
 ``StationRevision``   maps ``(station, number)`` to one reversion ``Revision``.
 ``StationSequence``   allocates the next station-local number under a row lock.
-``Device``            current value and current station revision per device.
+``Device``            one station slot: current value and current revision.
 ``StationRoute``      persisted station -> database routing state.
 
+Physical instruments (the things moved between stations) are tracked by their
+unique factory serial number in the *control* database:
+
+``Instrument``        serial -> the single station slot it currently occupies.
+``InstrumentMove``    append-only register/transfer occupation timeline.
+``InstrumentEvent``   one immutable attribution row per calibration of a
+                      registered instrument, stored in the *station* database
+                      of the calibration so it commits atomically with the
+                      ``StationRevision``.  It keeps the station, station-local
+                      number and revision number, value and comment as they were
+                      at calibration time.
+
 The station-local number is the only revision identifier the service exposes.
-It is preserved verbatim by the east -> west handover, while the underlying
-reversion primary keys are remapped when rows are copied into the west
-database.
+It is preserved verbatim by the east -> west station handover, while the
+underlying reversion primary keys are remapped when rows are copied into the
+west database.
 """
 
 from django.db import models
@@ -84,6 +96,13 @@ class Device(models.Model):
     number = models.BigIntegerField()
     key = models.CharField(max_length=191, unique=True, editable=False)
     value = models.BigIntegerField()
+    # Factory serial of the physical instrument currently occupying this
+    # slot.  Empty means the slot is not bound to a registered instrument.
+    # The binding is part of the station database transaction, so a
+    # calibration is attributed to exactly the instrument that occupied the
+    # slot when its revision was written.  Historical attribution itself is
+    # kept in ``InstrumentEvent`` rows and is never rewritten by a rebinding.
+    serial = models.CharField(max_length=191, blank=True, default="", db_index=True)
     current_revision = models.ForeignKey(
         StationRevision,
         blank=True,
@@ -140,6 +159,155 @@ class StationRoute(models.Model):
 
     def __str__(self):
         return f"{self.station} -> {self.db_alias} ({self.state})"
+
+
+class Instrument(models.Model):
+    """A physical instrument identified by its unique factory serial number.
+
+    The row lives in the control database and is the global authority for the
+    question "which station slot does this instrument occupy right now?".
+    A serial is unique and an instrument occupies exactly one
+    ``(station, number)`` pair at a time; the unique slot constraint also
+    guarantees a slot is never registered to two instruments simultaneously.
+
+    Moving an instrument between stations is a transfer: the registry row is
+    updated to the destination slot, a fresh :class:`Device` row carrying the
+    current value is created at the destination, and the source slot's
+    ``Device.serial`` binding is released so the old station number can be
+    assigned to a replacement instrument.  The transfer never writes a
+    calibration revision and never resets the current value.
+    """
+
+    serial = models.CharField(max_length=191, unique=True)
+    station = models.CharField(max_length=64, db_index=True)
+    number = models.BigIntegerField()
+    label = models.CharField(max_length=191, blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "calibration"
+        ordering = ("serial",)
+        constraints = [
+            models.UniqueConstraint(
+                fields=("station", "number"),
+                name="calibration_instrument_slot_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=("station", "number"), name="cal_inst_slot_idx"),
+        ]
+
+    def __str__(self):
+        return f"{self.serial} at {self.station}/{self.number}"
+
+
+class InstrumentMove(models.Model):
+    """Append-only occupation timeline for one instrument.
+
+    A ``register`` row records the initial binding of a serial to an existing
+    slot; a ``transfer`` row records a move from one slot to another.  The set
+    of stations appearing here (plus the current :class:`Instrument`) tells
+    serial-history reads which station databases may contain this instrument's
+    :class:`InstrumentEvent` rows.
+    """
+
+    KIND_REGISTER = "register"
+    KIND_TRANSFER = "transfer"
+    KINDS = (
+        (KIND_REGISTER, "register"),
+        (KIND_TRANSFER, "transfer"),
+    )
+
+    instrument = models.ForeignKey(
+        Instrument,
+        on_delete=models.CASCADE,
+        related_name="moves",
+    )
+    serial = models.CharField(max_length=191, db_index=True)
+    kind = models.CharField(max_length=32, choices=KINDS, default=KIND_REGISTER)
+    from_station = models.CharField(max_length=64, blank=True, default="")
+    from_number = models.BigIntegerField(blank=True, null=True)
+    to_station = models.CharField(max_length=64)
+    to_number = models.BigIntegerField()
+    comment = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        app_label = "calibration"
+        ordering = ("created_at", "id")
+
+    def __str__(self):
+        if self.kind == self.KIND_TRANSFER:
+            return f"{self.serial}: {self.from_station}/{self.from_number} -> {self.to_station}/{self.to_number}"
+        return f"{self.serial}: registered at {self.to_station}/{self.to_number}"
+
+
+class InstrumentEvent(models.Model):
+    """One calibration entry of a registered physical instrument.
+
+    Stored in the station database of the submission and created in the same
+    transaction as the :class:`StationRevision`, so a successful commit always
+    has exactly one event per calibrated instrument and an event can never
+    exist without its revision.
+
+    The row is an immutable snapshot: ``station``/``device_number`` are the
+    slot the instrument occupied *at that time*, ``revision_number`` is the
+    station-local revision allocated then, and ``value``/``comment`` are the
+    submitted value and remark.  Later reassignment of the station number to
+    another instrument never touches these rows, which is what keeps both the
+    serial history and the station+revision history stable.
+    """
+
+    serial = models.CharField(max_length=191, db_index=True)
+    station = models.CharField(max_length=64, db_index=True)
+    device_number = models.BigIntegerField()
+    revision_number = models.BigIntegerField()
+    value = models.BigIntegerField()
+    comment = models.TextField(blank=True, default="")
+    created_at = models.DateTimeField(db_index=True)
+    station_revision = models.ForeignKey(
+        StationRevision,
+        blank=True,
+        null=True,
+        on_delete=models.CASCADE,
+        related_name="instrument_events",
+    )
+
+    class Meta:
+        app_label = "calibration"
+        ordering = ("created_at", "id")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("station", "revision_number", "device_number"),
+                name="calibration_instrumentevent_entry_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=("serial", "created_at"), name="cal_iev_serial_time"),
+            models.Index(
+                fields=("serial", "station", "revision_number"),
+                name="cal_iev_serial_rev",
+            ),
+        ]
+
+    def as_dict(self):
+        return {
+            "serial": self.serial,
+            "station": self.station,
+            "device": self.device_number,
+            "number": self.device_number,
+            "revision": self.revision_number,
+            "value": self.value,
+            "comment": self.comment,
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+
+    def __str__(self):
+        return (
+            f"{self.serial} @ {self.station}/{self.device_number} "
+            f"rev {self.revision_number} = {self.value}"
+        )
 
 
 # The managed history of a device is exactly the group submissions recorded by

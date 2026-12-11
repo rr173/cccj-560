@@ -52,6 +52,7 @@ from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
 from calibration import inspection
+from calibration import instruments
 from calibration import service
 from calibration import routing
 
@@ -127,6 +128,17 @@ def _call(func, *args, **kwargs):
         return func(*args, **kwargs)
     except service.RevisionConflict as exc:
         raise ApiError(409, exc.as_dict()) from None
+    except instruments.UnknownInstrument as exc:
+        raise _json_error(404, "unknown_instrument", str(exc)) from None
+    except instruments.DestinationOccupied as exc:
+        raise _json_error(409, "destination_occupied", str(exc)) from None
+    except (
+        instruments.InstrumentAlreadyRegistered,
+        instruments.InstrumentSlotOccupied,
+    ) as exc:
+        raise _json_error(409, "instrument_conflict", str(exc)) from None
+    except instruments.InvalidInstrumentRequest as exc:
+        raise _json_error(400, "invalid_request", str(exc)) from None
     except service.UnknownStation as exc:
         raise _json_error(404, "unknown_station", str(exc)) from None
     except service.UnknownDevice as exc:
@@ -135,6 +147,191 @@ def _call(func, *args, **kwargs):
         raise _json_error(404, "unknown_revision", str(exc)) from None
     except (service.InvalidRestoreRequest, service.InvalidValue) as exc:
         raise _json_error(400, "invalid_request", str(exc)) from None
+
+
+# ---------------------------------------------------------------------------
+# Physical-instrument (factory serial) API
+# ---------------------------------------------------------------------------
+
+_SERIAL_KEYS = ("serial", "factory_serial", "factoryNumber", "sn", "serial_number")
+_STATION_KEYS = (
+    "target_station",
+    "to_station",
+    "destination_station",
+    "dest_station",
+    "station_name",
+    "station",
+)
+_NUMBER_KEYS = (
+    "target_device",
+    "target_number",
+    "to_number",
+    "destination_device",
+    "destination_number",
+    "dest_device",
+    "dest_number",
+    "device_number",
+    "station_number",
+    "device",
+    "number",
+)
+_COMMENT_KEYS = ("comment", "remark", "note", "notes", "memo")
+
+
+def _first_key(mapping, keys):
+    for key in keys:
+        value = mapping.get(key)
+        if value not in (None, ""):
+            return value
+    return None
+
+
+def _serial_body(body):
+    return _first_key(body, _SERIAL_KEYS)
+
+
+def _destination_body(body):
+    """Extract ``(target_station, target_number, comment)`` from a body.
+
+    For transfer calls the destination may be spelled with explicit
+    ``target_*`` keys or with the plain ``station``/``device`` pair that the
+    serial client sends as its new location/hint.
+    """
+    station = body.get("target_station") or body.get("to_station") or body.get("station")
+    number = (
+        body.get("target_device")
+        or body.get("target_number")
+        or body.get("to_number")
+        or body.get("device_number")
+        or body.get("station_number")
+        or body.get("device")
+        or body.get("number")
+    )
+    comment = _first_key(body, _COMMENT_KEYS) or ""
+    return station, number, comment
+
+
+def _register_from_body(body):
+    serial = _serial_body(body)
+    station = _first_key(body, _STATION_KEYS)
+    number = _first_key(body, _NUMBER_KEYS)
+    label = body.get("label") or body.get("name") or ""
+    initial_value = body.get("initial_value", body.get("value"))
+    return instruments.register_instrument(
+        serial, station, number, label=label, initial_value=initial_value
+    )
+
+
+def _transfer_from_body(body, serial=None):
+    serial = serial or _serial_body(body)
+    station, number, comment = _destination_body(body)
+    return instruments.transfer_instrument(serial, station, number, comment=comment)
+
+
+def _hint_from_body(body, url_station=None):
+    hint = body.get("hint")
+    if isinstance(hint, dict):
+        return hint
+    hint = {}
+    station = body.get("station") or body.get("station_name") or url_station
+    number = body.get("device") or body.get("number") or body.get("device_number") or body.get("station_number")
+    if station:
+        hint["station"] = station
+    if number not in (None, ""):
+        hint["device"] = number
+    return hint or None
+
+
+def _instrument_calibration_response(serial, body, url_station=None):
+    # Accept both the flat serial body and the group-shaped body used by the
+    # station API: {"devices": [{"serial": ..., "device": 7, "value": 10}],
+    # "comment": "..."}.  A serial submission always carries one instrument.
+    entry = body
+    devices = body.get("devices")
+    if isinstance(devices, list) and devices:
+        first = devices[0]
+        if isinstance(first, dict):
+            entry = dict(first)
+            # The top-level comment applies when the entry has none.
+            entry.setdefault("comment", body.get("comment", ""))
+    serial = serial or _serial_body(entry) or _serial_body(body)
+    value = entry.get("value", entry.get("calibration_value", entry.get("measured_value")))
+    comment = _first_key(entry, _COMMENT_KEYS)
+    if comment is None:
+        comment = _first_key(body, _COMMENT_KEYS) or ""
+    hint = _hint_from_body(entry, url_station=url_station)
+    if hint is None:
+        hint = _hint_from_body(body, url_station=url_station)
+    submission = _call(instruments.commit_instrument, serial, value, comment, hint)
+    return JsonResponse(submission.as_dict(), status=201)
+
+
+def _dispatch_instruments(request, parts, method):
+    # /instruments
+    if len(parts) == 1:
+        if method in ("GET", "HEAD"):
+            return JsonResponse(instruments.list_instruments())
+        if method == "POST":
+            body = _decode(request)
+            return JsonResponse(_call(_register_from_body, body), status=201)
+        raise _json_error(405, "method_not_allowed", "Use GET or POST")
+
+    head = parts[1]
+
+    # /instruments/register/  and  /instruments/transfer/
+    if head == "register" and len(parts) == 2:
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        body = _decode(request)
+        return JsonResponse(_call(_register_from_body, body), status=201)
+
+    if head == "transfer" and len(parts) == 2:
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        body = _decode(request)
+        return JsonResponse(_call(_transfer_from_body, body))
+
+    serial = head
+
+    # /instruments/<serial>
+    if len(parts) == 2:
+        if method in ("GET", "HEAD"):
+            return JsonResponse(_call(instruments.read_instrument, serial))
+        if method == "POST":
+            body = _decode(request)
+            return _instrument_calibration_response(serial, body)
+        raise _json_error(405, "method_not_allowed", "Use GET or POST")
+
+    action = parts[2]
+
+    # /instruments/<serial>/calibrations|commit/
+    if action in ("calibrations", "commit", "calibration") and len(parts) == 3:
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        body = _decode(request)
+        return _instrument_calibration_response(serial, body)
+
+    # /instruments/<serial>/transfer/
+    if action == "transfer" and len(parts) == 3:
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        body = _decode(request)
+        return JsonResponse(_call(_transfer_from_body, body, serial=serial))
+
+    # /instruments/<serial>/history/
+    if action in ("history", "events") and len(parts) == 3:
+        if method not in ("GET", "HEAD"):
+            raise _json_error(405, "method_not_allowed", "Use GET")
+        history = _call(instruments.instrument_history, serial)
+        return JsonResponse({"serial": serial, "history": history, "count": len(history)})
+
+    # /instruments/<serial>/current/
+    if action in ("current", "state") and len(parts) == 3:
+        if method not in ("GET", "HEAD"):
+            raise _json_error(405, "method_not_allowed", "Use GET")
+        return JsonResponse(_call(instruments.read_instrument, serial))
+
+    raise _json_error(404, "not_found", "Unknown instrument endpoint")
 
 
 # ---------------------------------------------------------------------------
@@ -428,6 +625,26 @@ def _dispatch(request, parts, method):
             raise _json_error(409, "handover_failed", str(exc)) from None
         return JsonResponse(payload)
 
+    if head in ("instruments", "instrument"):
+        return _dispatch_instruments(request, ["instruments"] + parts[1:], method)
+
+    # Alternative serial-first path shapes accepted as aliases:
+    #   POST /api/serial/<serial>/calibrations/
+    #   GET  /api/serial/<serial>/
+    #   POST /api/devices/by-serial/<serial>/calibrations/
+    if head == "serial" and len(parts) >= 2:
+        return _dispatch_instruments(request, ["instruments"] + parts[1:], method)
+
+    if head == "devices" and len(parts) >= 2 and parts[1] == "by-serial":
+        return _dispatch_instruments(request, ["instruments"] + parts[2:], method)
+
+    if head == "calibrations" and len(parts) >= 2 and parts[1] == "by-serial":
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        body = _decode(request)
+        serial = _serial_body(body)
+        return _instrument_calibration_response(serial, body)
+
     if head in ("inspections", "inspection", "inspect") and len(parts) >= 2:
         # Alternative shape: api/inspections/<station>[/verify/].
         if method != "POST":
@@ -451,10 +668,47 @@ def _dispatch(request, parts, method):
                 raise _json_error(400, "invalid_request", "'numbers' must be integers") from None
         return JsonResponse(_call(service.read_group, station, numbers))
 
+    # Admin alias: bind a factory serial to an existing station slot:
+    #   POST /api/stations/<station>/devices/<number>/serial/
+    #   body {"serial": "SN-...", "label": "..."}
+    if (
+        resource == "devices"
+        and len(parts) == 5
+        and parts[4] in ("serial", "bind-serial", "bind", "instrument", "register")
+        and method == "POST"
+    ):
+        body = _decode(request)
+        serial = _serial_body(body)
+        label = body.get("label") or body.get("name") or ""
+        initial_value = body.get("initial_value", body.get("value"))
+        try:
+            device_number = int(parts[3])
+        except ValueError:
+            raise _json_error(400, "invalid_request", "Device number must be an integer") from None
+        return JsonResponse(
+            _call(instruments.register_instrument, serial, station, device_number,
+                  label=label, initial_value=initial_value),
+            status=201,
+        )
+
     if resource == "calibrations" and len(parts) == 3:
         if method != "POST":
             raise _json_error(405, "method_not_allowed", "Use POST")
         body = _decode(request)
+        # Serial-based submissions on the station URL, in either flat or
+        # single-entry group shape.  The URL station/device act only as the
+        # client's hint; the serial is authoritative and the response reports
+        # the station actually used.
+        if body.get("serial") is not None and "devices" not in body:
+            return _instrument_calibration_response(str(body["serial"]), body, url_station=station)
+        raw_devices = body.get("devices")
+        if isinstance(raw_devices, list) and len(raw_devices) == 1 and isinstance(raw_devices[0], dict):
+            entry = raw_devices[0]
+            entry_serial = entry.get("serial") or entry.get("factory_serial") or entry.get("sn")
+            if entry_serial is not None:
+                return _instrument_calibration_response(
+                    str(entry_serial), body, url_station=station
+                )
         updates = _parse_device_updates(body)
         number = _call(service.commit, station, updates, body.get("comment", ""))
         return JsonResponse({"station": station, "revision": number}, status=201)

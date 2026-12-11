@@ -13,7 +13,7 @@ import urllib.error
 import urllib.request
 import uuid
 from http.client import HTTPConnection, HTTPSConnection
-from urllib.parse import urlparse
+from urllib.parse import quote, urlparse
 
 
 class ServiceError(Exception):
@@ -91,6 +91,86 @@ class CalibrationClient:
             {"devices": devices, "comment": comment},
         )
         return payload["revision"]
+
+    # -- physical instruments (factory serial) ---------------------------
+    def register_instrument(self, serial, station, device, label="", value=None):
+        """Bind a factory serial to an existing ``(station, device)`` slot.
+
+        Existing history of the slot is attributed to the serial.  ``value``
+        is only used when the slot does not exist yet.  Returns the instrument
+        view (current position, value and full history).
+        """
+        body = {"serial": serial, "station": station, "device": device}
+        if label:
+            body["label"] = label
+        if value is not None:
+            body["value"] = value
+        return self._post("api/instruments/register/", body)
+
+    def transfer_instrument(self, serial, station, device, comment=""):
+        """Move a registered instrument to a free ``(station, device)`` slot."""
+        body = {"station": station, "device": device}
+        if comment:
+            body["comment"] = comment
+        return self._post(
+            f"api/instruments/{quote(str(serial), safe='')}/transfer/", body
+        )
+
+    def instruments(self):
+        """List all registered instruments with their current calibration."""
+        return self._get("api/instruments/")
+
+    def instrument(self, serial):
+        """Current position/value plus the complete serial history."""
+        return self._get(f"api/instruments/{quote(str(serial), safe='')}/")
+
+    def instrument_history(self, serial):
+        """Return only the ordered calibration history of a serial."""
+        return self._get(
+            f"api/instruments/{quote(str(serial), safe='')}/history/"
+        )["history"]
+
+    def commit_instrument(self, serial, value, comment="", station=None, device=None):
+        """Submit one calibration by factory serial.
+
+        ``station``/``device`` are the optional last-known location hint
+        (from a previous response).  The serial is authoritative; the returned
+        payload reports the station and station-local revision actually used,
+        for example::
+
+            {"serial": "SN-7", "station": "west", "device": 8,
+             "revision": 42, "value": 1234, "hint_matched": False, ...}
+
+        The returned dict is also a mapping, so callers can read
+        ``response["revision"]`` directly.
+        """
+        body = {"value": value, "comment": comment or ""}
+        if station is not None:
+            body["station"] = station
+        if device is not None:
+            body["device"] = device
+        return self._post(
+            f"api/instruments/{quote(str(serial), safe='')}/calibrations/", body
+        )
+
+    # Vocabulary aliases for callers that name the operation differently.
+    def commit_by_serial(self, serial, value, comment="", station=None, device=None):
+        return self.commit_instrument(serial, value, comment, station=station, device=device)
+
+    def commit_serial(self, serial, value, comment="", station=None, device=None):
+        return self.commit_instrument(serial, value, comment, station=station, device=device)
+
+    def submit_instrument(self, serial, value, comment="", station=None, device=None):
+        return self.commit_instrument(serial, value, comment, station=station, device=device)
+
+    def get_instrument(self, serial):
+        return self.instrument(serial)
+
+    def register_device_serial(self, serial, station, device, label="", value=None):
+        return self.register_instrument(serial, station, device, label=label, value=value)
+
+    def move_instrument(self, serial, station, device, comment=""):
+        return self.transfer_instrument(serial, station, device, comment=comment)
 
     def revision(self, station, revision):
         return self._get(f"api/stations/{station}/revisions/{revision}/")

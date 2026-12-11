@@ -34,7 +34,12 @@ from django.db import transaction
 from django.utils import timezone
 
 from calibration import routing, service
-from calibration.models import Device, StationRevision, StationSequence
+from calibration.models import (
+    Device,
+    InstrumentEvent,
+    StationRevision,
+    StationSequence,
+)
 from reversion.models import Revision, Version
 
 
@@ -124,10 +129,42 @@ def _copy_source_to_target(source, target, station):
                     "station": station,
                     "number": device.number,
                     "value": device.value,
+                    "serial": device.serial or "",
                     "current_revision_id": current_id,
                 },
             )
             copied_devices += 1
+
+        # Copy physical-instrument attribution events so a factory-serial
+        # history stays complete after the station handover.  The
+        # StationRevision foreign key is remapped to the target row carrying
+        # the same station-local number; the snapshot fields (station,
+        # station number, revision number, value, comment) are copied
+        # verbatim because they describe the calibration as it happened.
+        source_events = list(
+            InstrumentEvent.objects.using(source).filter(station=station).order_by("id")
+        )
+        copied_events = skipped_events = 0
+        for event in source_events:
+            already = InstrumentEvent.objects.using(target).filter(
+                station=station,
+                revision_number=event.revision_number,
+                device_number=event.device_number,
+            ).exists()
+            if already:
+                skipped_events += 1
+                continue
+            InstrumentEvent.objects.using(target).create(
+                serial=event.serial,
+                station=event.station,
+                device_number=event.device_number,
+                revision_number=event.revision_number,
+                value=event.value,
+                comment=event.comment,
+                created_at=event.created_at,
+                station_revision_id=target_revision_ids.get(event.revision_number),
+            )
+            copied_events += 1
 
         # Carry the sequence so the next submission continues the history.
         source_sequence = (
@@ -150,6 +187,8 @@ def _copy_source_to_target(source, target, station):
         "revisions_copied": copied_revisions,
         "revisions_already_present": skipped_revisions,
         "devices_copied": copied_devices,
+        "events_copied": copied_events,
+        "events_already_present": skipped_events,
         "next_revision": StationSequence.objects.using(target).get(station=station).next_number,
     }
 

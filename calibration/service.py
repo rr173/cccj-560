@@ -37,7 +37,12 @@ from reversion.signals import post_revision_commit
 
 from calibration import routing
 from calibration.routing import control_db
-from calibration.models import Device, StationRevision, StationSequence
+from calibration.models import (
+    Device,
+    InstrumentEvent,
+    StationRevision,
+    StationSequence,
+)
 
 
 class CalibrationError(Exception):
@@ -153,8 +158,9 @@ def station_fence(station, db=None):
 
     Callers must resolve the station's database *inside* this block: a writer
     that blocks while a handover copies must wake up on the new route, not
-    write to the retired database.  Passing ``db`` only hints where to check
-    for PostgreSQL; it is not used for routing.
+    write to the retired database.  The optional ``db`` argument is accepted
+    for compatibility (handover passes the source alias) but the advisory
+    backend is always the control database.
 
     The lock is held for the duration of the block and released in
     ``finally``, so a crashed worker cannot wedge the station.
@@ -163,22 +169,28 @@ def station_fence(station, db=None):
     with lock:
         connection = None
         acquired = False
-        probe = db or control_db()
-        if connections[probe].vendor == "postgresql":
-            # Use a dedicated connection so the advisory lock cannot be
-            # released early by an unrelated commit on the station connection.
-            connection = connections[control_db()]
+        # The cross-process fence lives on the CONTROL database (the same
+        # database that persists routes and the instrument registry), so the
+        # advisory-lock backend must be chosen from the control connection's
+        # vendor -- not from the station alias a caller happened to pass as a
+        # hint.  A deployment with a SQLite control database therefore uses
+        # the in-process lock only instead of issuing PG-only SQL on SQLite.
+        control_alias = control_db()
+        if connections[control_alias].vendor == "postgresql":
+            # Use the control connection so the advisory lock cannot be
+            # released early by an unrelated commit on a station connection.
+            # Session-level advisory locks survive transaction commits.
+            connection = connections[control_alias]
             if connection.connection is None:
                 connection.connect()
-            if connection.in_atomic_block:  # pragma: no cover - defensive
-                connection = None
-            else:
+            if not connection.in_atomic_block:  # pragma: no cover - defensive
                 with connection.cursor() as cursor:
                     cursor.execute("SELECT pg_advisory_lock(%s)", [fence_key(station)])
                 acquired = True
-                # The lock may only have become available after a handover
-                # finished in another worker; pick up the route it published.
-                routing.refresh_station(station)
+        # The lock may only have become available after a handover/transfer
+        # finished in another worker; pick up the route it published.  This
+        # also refreshes the cache on non-PostgreSQL control deployments.
+        routing.refresh_station(station)
         try:
             yield
         finally:
@@ -332,7 +344,14 @@ def _save_group(station, db, number, changes, comment):
 
     ``changes`` maps device number -> (value, Device row or None when new).
     Returns the created :class:`StationRevision`.
+
+    Every touched slot that is currently bound to a registered factory serial
+    also gets one immutable :class:`InstrumentEvent` in the same transaction, so
+    serial-number history is complete and exactly-once for every submission,
+    including unchanged-value write-backs and group restores.
     """
+
+    saved = []
 
     def operation():
         reversion.set_comment(comment)
@@ -345,17 +364,35 @@ def _save_group(station, db, number, changes, comment):
             # into the revision even when its value did not change.
             device.save(using=db)
             reversion.add_to_revision(device, model_db=db)
+            saved.append((device_number, value, device))
 
     revision = _capture_revision(db, operation)
+    created_at = timezone.now()
     station_revision = StationRevision.objects.using(db).create(
         station=station,
         number=number,
         revision_id=revision.pk,
-        created_at=timezone.now(),
+        created_at=created_at,
     )
     Device.objects.using(db).filter(station=station, number__in=list(changes)).update(
         current_revision_id=station_revision.pk
     )
+    events = [
+        InstrumentEvent(
+            serial=device.serial,
+            station=station,
+            device_number=device_number,
+            revision_number=number,
+            value=value,
+            comment=comment or "",
+            created_at=created_at,
+            station_revision=station_revision,
+        )
+        for device_number, value, device in saved
+        if getattr(device, "serial", "")
+    ]
+    if events:
+        InstrumentEvent.objects.using(db).bulk_create(events)
     return station_revision
 
 
@@ -694,6 +731,39 @@ from calibration.inspection import (  # noqa: E402
     verify_inspection,
 )
 
+# Physical-instrument (factory serial) registry and transfers live in
+# :mod:`calibration.instruments`, which calls back into this module's
+# ``commit`` and station fence.  The names are therefore re-exported lazily
+# (PEP 562) so ``from calibration import service`` stays the single in-process
+# entry point without an import cycle.
+_INSTRUMENT_EXPORTS = {
+    "register_instrument": "register_instrument",
+    "transfer_instrument": "transfer_instrument",
+    "move_instrument": "transfer_instrument",
+    "commit_instrument": "commit_instrument",
+    "commit_by_serial": "commit_instrument",
+    "read_instrument": "read_instrument",
+    "get_instrument": "read_instrument",
+    "instrument_history": "instrument_history",
+    "list_instruments": "list_instruments",
+    "InstrumentError": "InstrumentError",
+    "UnknownInstrument": "UnknownInstrument",
+    "InvalidInstrumentRequest": "InvalidInstrumentRequest",
+    "InstrumentAlreadyRegistered": "InstrumentAlreadyRegistered",
+    "InstrumentSlotOccupied": "InstrumentSlotOccupied",
+    "DestinationOccupied": "DestinationOccupied",
+}
+
+
+def __getattr__(name):
+    target = _INSTRUMENT_EXPORTS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    from calibration import instruments as _instruments
+
+    return getattr(_instruments, target)
+
+
 __all__ = [
     "CalibrationError",
     "UnknownStation",
@@ -715,4 +785,5 @@ __all__ = [
     "verify_inspection",
     "InspectionRejected",
     "InvalidInspectionRequest",
+    *_INSTRUMENT_EXPORTS.keys(),
 ]

@@ -12,7 +12,20 @@ Concepts
   of devices and an independent revision sequence.
 * **Device** -- an integer station-local number and an integer calibration
   value.  Two stations may use the same device number; the pair
-  ``(station, number)`` is unique.
+  ``(station, number)`` is unique.  A device row is the *slot* at a station;
+  its reversion key ``"<station>:<number>"`` is the identity stored in every
+  historical version of that slot.
+* **Instrument** -- a physical meter identified by its unique factory serial
+  number (``serial``).  An instrument occupies exactly one station slot at a
+  time; the control-database ``Instrument`` registry maps serial -> current
+  ``(station, number)`` and the append-only ``InstrumentMove`` timeline records
+  registrations and transfers.
+* **Instrument event** -- one immutable ``InstrumentEvent`` row in the
+  station database of a calibration, written in the same transaction as the
+  ``StationRevision``.  It records the serial together with the station,
+  station-local number, station-local revision, value and comment *as they
+  were at calibration time*.  Serial-number history is the merge of these
+  rows across every station database the instrument has occupied.
 * **Revision** -- one group submission.  A submission sets one or more devices
   of one station; all changes take effect together and the submission becomes
   the *current revision* of every device in the group, even if a value was
@@ -77,6 +90,13 @@ Endpoint                       Method Purpose
 ``api/stations/<s>/revisions/<n>/expected-current/`` GET history + current revisions
 ``api/stations/<s>/restores/`` POST guarded restore (409 on conflict)
 ``api/stations/<s>/inspections/`` POST patrol inspection ZIP verify
+``api/instruments/``           GET list registered instruments; POST register
+``api/instruments/register/``  POST bind a factory serial to a station slot
+``api/instruments/transfer/``   POST move a serial to a free station number
+``api/instruments/<serial>/``  GET current position/value + full history
+``api/instruments/<serial>/history/`` GET the serial's ordered history
+``api/instruments/<serial>/calibrations/`` POST calibrate by serial
+``api/instruments/<serial>/transfer/`` POST transfer that serial
 ``status/``                    GET    routes, readiness, latest revisions
 ``api/routes/reload/``         POST   reload routing from durable storage
 ``api/handover/start/<s>/``    POST   copy + switch a station to a target DB
@@ -106,6 +126,102 @@ equivalent ``{"revision": n, "devices": [{"device": 1,
   revision, so an older expectation correctly fails.
 * Because the expectations are station-local numbers, a snapshot taken before
   the handover can be applied after the old database is gone.
+
+Physical instruments and factory serials
+-----------------------------------------
+
+Station numbers identify *slots*, not physical meters: east and west can both
+have device ``7``, and a slot number is reassigned after an instrument moves.
+The instrument layer adds the stable identity (the factory serial) on top of
+the station history without changing the existing station+revision contract.
+
+Registration (administrator)::
+
+    POST /calibration/api/instruments/register/
+    {"serial": "SN-EAST-007", "station": "east", "device": 7,
+     "label": "East slot 7 reference meter"}
+
+The slot normally already exists with history; every earlier revision of that
+``(station, number)`` slot is back-filled onto the serial (entries already
+attributed to another serial are never rewritten).  Registering the same
+serial at the same slot is idempotent.  A serial already registered at another
+slot must be moved with a transfer.  The management equivalent is
+``manage.py calibration_instrument register SN-EAST-007 east 7`` and the
+``calibration.admin`` admin site exposes the registry and event tables.
+
+Transfer (administrator) moves a registered instrument to a **free** slot of
+(usually another) station::
+
+    POST /calibration/api/instruments/transfer/
+    {"serial": "SN-EAST-007", "station": "west", "device": 8,
+     "comment": "east 7 -> west free slot"}
+
+(The destination may also be spelled ``target_station``/``target_device``;
+``POST /api/instruments/<serial>/transfer/`` with the same body works too.)
+
+* A destination that already has a device row or a registered instrument is
+  rejected with HTTP 409 ``destination_occupied``; nothing is changed.
+* The current calibration value is carried to the new slot unchanged and the
+  transfer creates **no** calibration revision and **no** history entry.
+* The source slot's ``Device.serial`` binding is released, so the old station
+  number (for example east ``7``) can afterwards be registered to a replacement
+  instrument with ``register``.
+* The transfer takes the station write fences for both stations in sorted
+  order (in-process locks plus PostgreSQL advisory locks on the control
+  database), and serial writes resolve their slot inside the fence with a
+  re-check loop.  A calibration that blocks while a transfer moves its serial
+  wakes up on the new slot and is written exactly once.
+
+Serial-based calibration (continuous clients)::
+
+    POST /calibration/api/instruments/SN-EAST-007/calibrations/
+    {"value": 12345, "comment": "continuous check",
+     "station": "east", "device": 7}
+
+The optional ``station``/``device`` pair is the **hint** copied from the
+previous successful response (the client may also send a ``hint`` object).
+The serial is always authoritative: if the hint is stale (the instrument has
+moved and its old number was reassigned to a replacement), the write is routed
+to the serial's current slot and the response reports what was actually used::
+
+    201 {"serial": "SN-EAST-007", "station": "west", "device": 8,
+         "number": 8, "revision": 42, "value": 12345, "comment": "...",
+         "hint_station": "east", "hint_device": 7, "hint_matched": false}
+
+The client should keep the returned ``station``/``device``/``revision`` for
+its next hint and its own records.  The Python client has matching methods
+``CalibrationClient.register_instrument``,
+``transfer_instrument``, ``commit_instrument`` (returns the full response
+mapping), ``instrument`` and ``instrument_history``.
+
+Reads::
+
+    GET /calibration/api/instruments/SN-EAST-007/
+    GET /calibration/api/instruments/SN-EAST-007/history/
+
+The view returns the current slot and value plus the complete chronological
+history merged from every station database the serial has occupied.  Each
+entry is ``{"serial", "station", "device"|"number", "revision", "value",
+"comment", "created_at"}`` -- the station, in-station number and station-local
+revision as they were at calibration time.  Every successful serial submission
+creates exactly one ``InstrumentEvent`` (and one station revision/version),
+including an unchanged-value write-back; group restores of a bound slot are
+attributed the same way.
+
+The original station-scoped reads keep their exact meaning:
+``GET /api/stations/east/revisions/<n>/`` still returns the group that was
+calibrated at that revision, whose device ``7`` version holds the value the
+instrument had then.  Reassigning east/7 to a replacement only changes the
+current ``Device`` row and new revisions; it never rewrites old reversion
+versions or ``InstrumentEvent`` rows, so the moved instrument's serial history
+and the station+revision history agree about which physical instrument was
+calibrated.
+
+The end-to-end scenario (east 7 -> west free 8, west original 7 writing
+throughout, east 7 filled by a replacement, stale old-number hints,
+concurrent route reloads, exact-once verification of all three instruments)
+is implemented in ``demo/instrument_acceptance.py`` and is covered by
+``calibration/tests/test_instruments.py`` (SQLite and PostgreSQL).
 
 Patrol inspection verification
 ------------------------------
@@ -248,6 +364,13 @@ Commands
 
 * ``calibration_import <station> N=V ...`` -- create a station's initial group
   submission from legacy devices (revision 1 for a new station).
+* ``calibration_instrument register <serial> <station> <device> [--label L]
+  [--value V]`` -- bind a factory serial to an existing slot (back-filling its
+  history).
+* ``calibration_instrument transfer <serial> <target-station> <target-device>
+  [--comment C]`` -- move a registered instrument to a free slot.
+* ``calibration_instrument show <serial>`` / ``calibration_instrument list`` --
+  inspect the registry and merged serial history.
 * ``calibration_handover <station> <target> [--finalize] [--json]``.
 * ``calibration_reload_routes [--no-verify]``.
 
@@ -261,3 +384,10 @@ read/write fails unexpectedly.  ``demo/post_shutdown.py`` runs in a fresh
 process after the east server is stopped and verifies both stations, revision
 number continuity and a cross-handover restore.  ``demo/http_acceptance.py``
 drives the same flows through the HTTP API with ``CalibrationClient``.
+``demo/instrument_acceptance.py`` drives the factory-serial transfer scenario
+(three instruments, two+ concurrent serial writers from independent client
+threads/processes, stale old-number hints, route reloads) over HTTP and
+verifies every acknowledged revision against each serial's merged history;
+``calibration/tests/test_instruments.py`` covers registration back-fill,
+occupied-target rejection, stale-hint routing, slot reassignment isolation,
+exact-once history and concurrent transfers on both SQLite and PostgreSQL.
