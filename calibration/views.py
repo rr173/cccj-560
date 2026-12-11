@@ -29,16 +29,29 @@ Routes (all under the mount point, default ``/calibration/``):
     Body ``{"revision": 3, "devices": [{"device": 1, "expected_revision": 5}],
     "comment": "..."}``.  Conflict returns HTTP 409 and changes nothing.
 
+``POST stations/<station>/inspections/`` (also ``.../inspections/verify/``)
+    Patrol inspection verification.  ``multipart/form-data`` fields
+    ``revision`` (existing station-local cutoff), ``tolerance`` (non-negative
+    integer), ``manifest`` (JSON collection list) and ``package`` (the ZIP of
+    ``.cal`` collector files).  Per-file and per-device evidence results are
+    returned with HTTP 200; a malformed/unreadable archive, duplicate members
+    or files outside the manifest reject the whole package with HTTP 400.
+
 ``GET  status/`` / ``POST routes/reload/`` / ``POST handover/...``
     Administrative endpoints used during the east -> west handover.
 """
 
+import base64
+import io
 import json
+import os
+import tempfile
 
 from django.http import JsonResponse
 from django.views.decorators.csrf import csrf_exempt
 from django.views.decorators.http import require_http_methods
 
+from calibration import inspection
 from calibration import service
 from calibration import routing
 
@@ -124,6 +137,242 @@ def _call(func, *args, **kwargs):
         raise _json_error(400, "invalid_request", str(exc)) from None
 
 
+# ---------------------------------------------------------------------------
+# Patrol inspection verification
+# ---------------------------------------------------------------------------
+
+INSPECTION_REVISION_KEYS = (
+    "revision",
+    "cutoff_revision",
+    "cutoff",
+    "revision_number",
+    "cutoff_revision_number",
+    "cutoffRevision",
+)
+INSPECTION_TOLERANCE_KEYS = (
+    "tolerance",
+    "tol",
+    "allowed_tolerance",
+    "max_abs_error",
+    "tolerance_value",
+)
+INSPECTION_MANIFEST_KEYS = (
+    "manifest",
+    "manifest_json",
+    "collection_manifest",
+    "collection_list",
+    "checklist",
+    "list",
+)
+INSPECTION_MANIFEST_FILE_KEYS = (
+    "manifest",
+    "manifest_file",
+    "manifest_upload",
+    "collection_manifest",
+    "collection_list",
+)
+INSPECTION_PACKAGE_KEYS = (
+    "package",
+    "inspection_package",
+    "archive",
+    "zip",
+    "zip_file",
+    "collection_package",
+    "files",
+    "file",
+    "upload",
+    "data",
+)
+INSPECTION_JSON_PACKAGE_KEYS = (
+    "package",
+    "archive",
+    "zip",
+    "zip_base64",
+    "package_base64",
+    "data",
+)
+
+
+def _first_present(mapping, keys):
+    for key in keys:
+        if key in mapping and mapping[key] not in (None, ""):
+            return mapping[key]
+    return None
+
+
+def _scalar_from_manifest(manifest, keys):
+    """Pull a scalar (e.g. revision/tolerance) out of an embedded manifest."""
+    obj = manifest
+    if isinstance(obj, str):
+        try:
+            obj = json.loads(obj)
+        except json.JSONDecodeError:
+            return None
+    if isinstance(obj, dict):
+        return _first_present(obj, keys)
+    return None
+
+
+def _spool_raw_stream(request):
+    """Stream a raw ZIP request body to a private temp file (bounded RSS)."""
+    temp = tempfile.NamedTemporaryFile(prefix="cal-inspect-upload-", suffix=".zip", delete=False)
+    path = temp.name
+    try:
+        while True:
+            chunk = request.read(1 << 20)
+            if not chunk:
+                break
+            temp.write(chunk)
+        temp.flush()
+        temp.seek(0)
+    except Exception:
+        temp.close()
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+        raise
+
+    def cleanup():
+        try:
+            temp.close()
+        finally:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+
+    return temp, cleanup
+
+
+def _read_inspection_submission(request):
+    """Extract ``(revision_raw, tolerance_raw, manifest, package, cleanup)``.
+
+    Accepts multipart form uploads (the primary contract), JSON with a
+    base64-encoded package, and a raw ZIP body with query/header parameters.
+    The returned package is a seekable binary file object.  ``cleanup`` is a
+    no-op for request-owned uploads and releases any private spool file.
+    """
+    content_type = (request.content_type or "").split(";", 1)[0].strip().lower()
+
+    if content_type == "multipart/form-data":
+        post = request.POST
+        files = request.FILES
+        revision_raw = _first_present(post, INSPECTION_REVISION_KEYS)
+        tolerance_raw = _first_present(post, INSPECTION_TOLERANCE_KEYS)
+
+        manifest_raw = _first_present(post, INSPECTION_MANIFEST_KEYS)
+        manifest_file = _first_present(files, INSPECTION_MANIFEST_FILE_KEYS)
+        if manifest_raw is None and manifest_file is not None:
+            manifest_raw = manifest_file.read().decode("utf-8")
+
+        package = _first_present(files, INSPECTION_PACKAGE_KEYS)
+        if package is None:
+            # Fall back to the only uploaded file that is not the manifest.
+            for uploaded in files.values():
+                if manifest_file is not None and uploaded is manifest_file:
+                    continue
+                if getattr(uploaded, "name", "").lower().endswith(".json"):
+                    continue
+                package = uploaded
+                break
+        if package is not None:
+            package.seek(0)
+        return revision_raw, tolerance_raw, manifest_raw, package, lambda: None
+
+    if content_type == "application/json":
+        body = _decode(request)
+        revision_raw = _first_present(body, INSPECTION_REVISION_KEYS)
+        tolerance_raw = _first_present(body, INSPECTION_TOLERANCE_KEYS)
+        manifest = body.get("manifest")
+        if manifest is None:
+            manifest = _first_present(body, INSPECTION_MANIFEST_KEYS)
+        package_raw = _first_present(body, INSPECTION_JSON_PACKAGE_KEYS)
+        if package_raw is None:
+            raise _json_error(
+                400,
+                "invalid_request",
+                "JSON inspection request needs a base64 'package' field",
+            )
+        if isinstance(package_raw, dict):
+            package_raw = package_raw.get("content_base64") or package_raw.get("base64")
+        try:
+            package_bytes = base64.b64decode(package_raw, validate=False)
+        except (ValueError, TypeError):
+            raise _json_error(
+                400, "invalid_request", "'package' must be base64-encoded ZIP bytes"
+            ) from None
+        return revision_raw, tolerance_raw, manifest, io.BytesIO(package_bytes), lambda: None
+
+    # Raw body (application/zip, application/octet-stream, ...): parameters ride
+    # on the query string or headers; the manifest is a JSON string.
+    revision_raw = _first_present(request.GET, INSPECTION_REVISION_KEYS)
+    if revision_raw is None:
+        revision_raw = request.META.get("HTTP_X_CUTOFF_REVISION")
+    tolerance_raw = _first_present(request.GET, INSPECTION_TOLERANCE_KEYS)
+    if tolerance_raw is None:
+        tolerance_raw = request.META.get("HTTP_X_TOLERANCE")
+    manifest = _first_present(request.GET, INSPECTION_MANIFEST_KEYS)
+    if manifest is None:
+        manifest = request.META.get("HTTP_X_MANIFEST")
+    package, cleanup = _spool_raw_stream(request)
+    return revision_raw, tolerance_raw, manifest, package, cleanup
+
+
+def _run_inspection(request, station):
+    """Parse the submission and run the inspection service."""
+    try:
+        (
+            revision_raw,
+            tolerance_raw,
+            manifest,
+            package,
+            cleanup,
+        ) = _read_inspection_submission(request)
+    except Exception as exc:
+        from django.http.multipartparser import MultiPartParserError
+
+        if isinstance(exc, MultiPartParserError):
+            raise _json_error(
+                400, "invalid_request", f"Malformed upload submission: {exc}"
+            ) from None
+        raise
+    try:
+        if revision_raw is None:
+            revision_raw = _scalar_from_manifest(manifest, INSPECTION_REVISION_KEYS)
+        if tolerance_raw is None:
+            tolerance_raw = _scalar_from_manifest(manifest, INSPECTION_TOLERANCE_KEYS)
+        if revision_raw is None:
+            raise _json_error(400, "invalid_request", "'revision' (cutoff) is required")
+        if tolerance_raw is None:
+            raise _json_error(400, "invalid_request", "'tolerance' is required")
+        try:
+            cutoff = inspection.parse_integer(revision_raw, name="revision", minimum=1)
+            tolerance = inspection.parse_integer(
+                tolerance_raw, name="tolerance", non_negative=True
+            )
+        except inspection.InvalidInspectionRequest as exc:
+            raise _json_error(400, "invalid_request", str(exc)) from None
+        if package is None:
+            raise _json_error(
+                400, "invalid_request", "A ZIP package file is required (field 'package')"
+            )
+        try:
+            return inspection.verify_inspection(
+                station, cutoff, tolerance, manifest, package
+            )
+        except inspection.InspectionRejected as exc:
+            raise ApiError(exc.status, exc.as_dict()) from None
+        except inspection.InvalidInspectionRequest as exc:
+            raise _json_error(400, "invalid_request", str(exc)) from None
+        except service.UnknownStation as exc:
+            raise _json_error(404, "unknown_station", str(exc)) from None
+        except service.UnknownRevision as exc:
+            raise _json_error(404, "unknown_revision", str(exc)) from None
+    finally:
+        cleanup()
+
+
 @csrf_exempt
 def dispatch(request, path):
     """Dispatch a calibration API request.
@@ -179,6 +428,12 @@ def _dispatch(request, parts, method):
             raise _json_error(409, "handover_failed", str(exc)) from None
         return JsonResponse(payload)
 
+    if head in ("inspections", "inspection", "inspect") and len(parts) >= 2:
+        # Alternative shape: api/inspections/<station>[/verify/].
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        return JsonResponse(_run_inspection(request, parts[1]))
+
     if head != "stations" or len(parts) < 3:
         raise _json_error(404, "not_found", "Unknown calibration endpoint")
     station = parts[1]
@@ -219,6 +474,19 @@ def _dispatch(request, parts, method):
             body.get("comment", ""),
         )
         return JsonResponse({"station": station, "revision": number}, status=201)
+
+    if resource in ("inspections", "inspection", "inspect", "verification") and (
+        len(parts) == 3
+        or (len(parts) == 4 and parts[3] in ("verify", "run", "check"))
+    ):
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        return JsonResponse(_run_inspection(request, station))
+
+    if resource == "verify" and len(parts) == 3:
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        return JsonResponse(_run_inspection(request, station))
 
     if resource == "revisions" and len(parts) >= 4:
         try:

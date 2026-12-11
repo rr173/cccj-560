@@ -5,9 +5,15 @@ the same instance is used before and after the east -> west handover.  It is
 intentionally small and stdlib-only apart from ``urllib``.
 """
 
+import io
 import json
+import mimetypes
+import os
 import urllib.error
 import urllib.request
+import uuid
+from http.client import HTTPConnection, HTTPSConnection
+from urllib.parse import urlparse
 
 
 class ServiceError(Exception):
@@ -115,6 +121,159 @@ class CalibrationClient:
         }
         response = self._post(f"api/stations/{station}/restores/", body)
         return response["revision"]
+
+    # -- patrol inspection ----------------------------------------------
+    def verify_inspection(
+        self,
+        station,
+        cutoff_revision,
+        tolerance,
+        manifest,
+        package,
+        package_name="inspection.zip",
+        timeout=None,
+    ):
+        """Submit a patrol inspection ZIP with its collection manifest.
+
+        ``manifest`` is a JSON-serialisable manifest object (or a JSON string).
+        ``package`` is a ZIP file path, a binary file object opened for
+        reading, or raw ZIP bytes.  The multipart body is streamed from disk
+        when a path is given, so a ~100 MiB package is not copied into the
+        client process memory.
+
+        Returns the verification report dict.  File-level problems are reported
+        inside the payload with HTTP 200; whole-package rejection raises
+        :class:`ServiceError` with the error payload.
+        """
+        if isinstance(manifest, str):
+            manifest_text = manifest
+        else:
+            manifest_text = json.dumps(manifest)
+
+        if isinstance(package, (str, os.PathLike)):
+            package_path = os.fspath(package)
+            package_size = os.path.getsize(package_path)
+            package_handle = open(package_path, "rb")
+            close_handle = True
+        elif isinstance(package, (bytes, bytearray)):
+            package_bytes = bytes(package)
+            package_size = len(package_bytes)
+            package_handle = io.BytesIO(package_bytes)
+            close_handle = False
+        else:
+            package_handle = package
+            package_handle.seek(0, os.SEEK_END)
+            package_size = package_handle.tell()
+            package_handle.seek(0)
+            close_handle = False
+
+        boundary = "calibration-inspection-" + uuid.uuid4().hex
+        # Inspection packages can expand to ~100 MiB; the station API's
+        # default 30s timeout is for small JSON calls, so give the inspection
+        # transport a generous floor unless the caller overrides it.
+        if timeout is None:
+            timeout = max(self.timeout, 600)
+        try:
+            connection, prefix = self._open_connection(timeout)
+            try:
+                body_length = self._multipart_length(
+                    boundary,
+                    [
+                        ("revision", str(cutoff_revision)),
+                        ("tolerance", str(tolerance)),
+                        ("manifest", manifest_text),
+                    ],
+                    package_name,
+                    package_size,
+                )
+                path = prefix + f"api/stations/{station}/inspections/verify/"
+                headers = {
+                    "Content-Type": f"multipart/form-data; boundary={boundary}",
+                    "Content-Length": str(body_length),
+                    "Accept": "application/json",
+                }
+                connection.request("POST", path, headers=headers)
+                self._send_multipart(
+                    connection,
+                    boundary,
+                    [
+                        ("revision", str(cutoff_revision)),
+                        ("tolerance", str(tolerance)),
+                        ("manifest", manifest_text),
+                    ],
+                    package_name,
+                    package_handle,
+                )
+                response = connection.getresponse()
+                raw = response.read()
+                status = response.status
+            finally:
+                connection.close()
+        finally:
+            if close_handle:
+                package_handle.close()
+
+        try:
+            payload = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = {"message": raw.decode("utf-8", "replace")}
+        if status != 200:
+            raise ServiceError(status, payload)
+        return payload
+
+    def _open_connection(self, timeout):
+        parsed = urlparse(self.base_url)
+        prefix = parsed.path.rstrip("/") + "/"
+        if parsed.scheme == "https":
+            connection = HTTPSConnection(parsed.hostname, parsed.port or 443, timeout=timeout)
+        else:
+            connection = HTTPConnection(parsed.hostname, parsed.port or 80, timeout=timeout)
+        return connection, prefix
+
+    @staticmethod
+    def _multipart_length(boundary, fields, package_name, package_size):
+        length = 0
+        for name, value in fields:
+            length += len(f"--{boundary}\r\n".encode())
+            length += len(
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+            )
+            length += len(value.encode("utf-8")) + 2  # value + CRLF
+        length += len(f"--{boundary}\r\n".encode())
+        length += len(
+            f'Content-Disposition: form-data; name="package"; '
+            f'filename="{package_name}"\r\n'.encode()
+        )
+        length += len(
+            f"Content-Type: {mimetypes.guess_type(package_name)[0] or 'application/zip'}\r\n\r\n".encode()
+        )
+        length += package_size + 2
+        length += len(f"--{boundary}--\r\n".encode())
+        return length
+
+    @staticmethod
+    def _send_multipart(connection, boundary, fields, package_name, package_handle):
+        for name, value in fields:
+            connection.send(f"--{boundary}\r\n".encode())
+            connection.send(
+                f'Content-Disposition: form-data; name="{name}"\r\n\r\n'.encode()
+            )
+            connection.send(value.encode("utf-8"))
+            connection.send(b"\r\n")
+        connection.send(f"--{boundary}\r\n".encode())
+        connection.send(
+            f'Content-Disposition: form-data; name="package"; '
+            f'filename="{package_name}"\r\n'.encode()
+        )
+        content_type = mimetypes.guess_type(package_name)[0] or "application/zip"
+        connection.send(f"Content-Type: {content_type}\r\n\r\n".encode())
+        while True:
+            chunk = package_handle.read(1 << 20)
+            if not chunk:
+                break
+            connection.send(chunk)
+        connection.send(b"\r\n")
+        connection.send(f"--{boundary}--\r\n".encode())
 
     # -- administration -------------------------------------------------
     def reload_routes(self):

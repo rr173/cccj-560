@@ -76,6 +76,7 @@ Endpoint                       Method Purpose
 ``api/stations/<s>/revisions/<n>/`` GET historical group, values and comment
 ``api/stations/<s>/revisions/<n>/expected-current/`` GET history + current revisions
 ``api/stations/<s>/restores/`` POST guarded restore (409 on conflict)
+``api/stations/<s>/inspections/`` POST patrol inspection ZIP verify
 ``status/``                    GET    routes, readiness, latest revisions
 ``api/routes/reload/``         POST   reload routing from durable storage
 ``api/handover/start/<s>/``    POST   copy + switch a station to a target DB
@@ -105,6 +106,105 @@ equivalent ``{"revision": n, "devices": [{"device": 1,
   revision, so an older expectation correctly fails.
 * Because the expectations are station-local numbers, a snapshot taken before
   the handover can be applied after the old database is gone.
+
+Patrol inspection verification
+------------------------------
+
+After a patrol round the inspector submits the station name, an *existing*
+station-local cutoff revision, a non-negative integer tolerance, a collection
+manifest and a ZIP archive of the collector ``.cal`` files::
+
+    POST /calibration/api/stations/<station>/inspections/verify/
+    Content-Type: multipart/form-data
+
+    revision=12                      # existing station-local cutoff (inclusive)
+    tolerance=2                      # non-negative integer absolute tolerance
+    manifest={"a.cal": [1, 2], "b.cal": [3]}   # file name -> devices it covers
+    package=@inspection.zip          # the ZIP of .cal files
+
+The manifest is independent of the archive.  It is accepted as a file-name to
+device-number mapping, as ``[{"name": "a.cal", "devices": [1, 2]}]`` or as
+``{"files": [...]}`` (JSON string or field).  The ZIP may use stored or Deflate
+members and every member must be listed in the manifest; the route
+``.../inspections/`` and the alternative ``api/inspections/<station>/verify/``
+are aliases.  A raw ZIP body with ``?revision=&tolerance=&manifest=`` is also
+accepted, as is JSON with a base64 ``package``.
+
+Each ``.cal`` member starts with the ``CAL2`` magic followed by records of
+three little-endian signed 64-bit integers: device number, positive sample
+number and measured value (24 bytes each).  Records may span files and arrive
+unsorted.  The service streams the archive and aggregates through a
+per-request file-backed SQLite store, so a ~100 MiB package keeps the service
+RSS increment well under 64 MiB.
+
+Calibration basis and limits:
+
+* For each manifest device the basis is the latest station revision
+  ``<= revision`` that contains a version of the device, together with that
+  revision's station-local number and calibration value.  Writing the same
+  value back is a real submission and counts.
+* A sample is over limit only when
+  ``abs(measured - calibration_value) > tolerance`` (the boundary is allowed).
+* Identical ``(device, sample, value)`` records count once.  Different values
+  for the same ``(device, sample)`` in records that passed per-file checks make
+  that device ``evidence_incomplete``; the response reports the conflicting
+  sample numbers, values and involved files.  Conflicts never affect other
+  devices.
+
+Response (HTTP 200 whenever the package itself was accepted)::
+
+    {
+      "station": "east", "cutoff_revision": 12, "tolerance": 2,
+      "files": [
+        {"name": "a.cal", "status": "ok", "error": null, "records": 12000},
+        {"name": "tail.cal", "status": "error",
+         "error": "truncated_record", "message": "...", "records": 5000}
+      ],
+      "devices": [
+        {"device": 1, "status": "verified",
+         "calibration_revision": 11, "calibration_value": 1000, "tolerance": 2,
+         "over_limit_sample_count": 3,
+         "first_over_limit": {"sample": 7, "value": 1009}},
+        {"device": 2, "status": "no_calibration_basis", "reasons": ["no_calibration"]},
+        {"device": 3, "status": "evidence_incomplete",
+         "reasons": ["invalid_file", "conflicting_values"],
+         "affected_files": ["tail.cal", "a.cal"],
+         "file_errors": [{"name": "tail.cal", "error": "truncated_record"}],
+         "conflicts": [{"sample": 9, "values": [1000, 1003],
+                        "files": ["a.cal", "tail.cal"]}]}
+      ],
+      "summary": {"files_ok": 1, "files_error": 1, "files_missing": 0,
+                 "verified": 1, "no_calibration_basis": 1,
+                 "evidence_incomplete": 1}
+    }
+
+Per-file ``error`` codes are ``bad_magic``, ``truncated_record``,
+``member_checksum_failed`` (ZIP CRC/integrity), ``unexpected_device`` (a file
+contains a device it is not assigned to) and ``missing_file`` (a manifest
+member is absent from the ZIP).  A device assigned to any missing or invalid
+file is ``evidence_incomplete`` even when another good file covers it; a
+manifest device with no valid samples is likewise incomplete.  Bad files never
+block unaffected devices and the same process keeps serving later packages.
+
+Whole-package rejection (HTTP 400, no device results): an unreadable ZIP
+(``archive_unreadable``), duplicate member names (``duplicate_members``) or
+members not present in the manifest (``unexpected_files``).  Unknown stations
+return 404 ``unknown_station`` and a cutoff that is not an existing revision
+returns 404 ``unknown_revision``; malformed parameters or manifest return 400
+``invalid_request``.
+
+In-process entry point::
+
+    from calibration import service
+
+    report = service.verify_inspection(
+        "east", cutoff_revision=12, tolerance=2,
+        manifest={"a.cal": [1, 2]}, package=zip_file_or_path,
+    )
+
+The HTTP client has a matching streaming method:
+``CalibrationClient.verify_inspection(station, revision, tolerance, manifest,
+package_path)``.
 
 Handover (east -> west)
 -----------------------

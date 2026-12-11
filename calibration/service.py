@@ -684,3 +684,35 @@ def status():
             "state": routing.route_state(station),
         }
     return report
+
+
+# Patrol inspection verification lives in :mod:`calibration.inspection`; the
+# re-export keeps ``calibration.service`` the single in-process entry point.
+from calibration.inspection import (  # noqa: E402
+    InspectionRejected,
+    InvalidInspectionRequest,
+    verify_inspection,
+)
+
+__all__ = [
+    "CalibrationError",
+    "UnknownStation",
+    "UnknownDevice",
+    "InvalidValue",
+    "UnknownRevision",
+    "InvalidRestoreRequest",
+    "RevisionConflict",
+    "DeviceState",
+    "RevisionState",
+    "commit",
+    "register_devices",
+    "import_initial",
+    "restore",
+    "read_group",
+    "read_revision",
+    "read_expected_current",
+    "status",
+    "verify_inspection",
+    "InspectionRejected",
+    "InvalidInspectionRequest",
+]
