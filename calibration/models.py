@@ -25,6 +25,19 @@ unique factory serial number in the *control* database:
                       number and revision number, value and comment as they were
                       at calibration time.
 
+The review (re-check) workflow keeps its data in independently replaceable
+review PostgreSQL databases, never in the station databases:
+
+``ReviewRoute``       persisted station -> review-database routing, in the
+                      control database (the review handover's durable state).
+``ReviewConfig``      per-station enablement and the "review starts after this
+                      station-local revision" boundary, in the review database.
+``ReviewItem``        exactly one successful group submission, keyed by
+                      ``(station, number)`` with a frozen snapshot of the whole
+                      group, its state and the single claim token.
+``ReviewOutcome``     the immutable approved/returned conclusion of a closed
+                      item, written in the same transaction as the close.
+
 The station-local number is the only revision identifier the service exposes.
 It is preserved verbatim by the east -> west station handover, while the
 underlying reversion primary keys are remapped when rows are copied into the
@@ -159,6 +172,176 @@ class StationRoute(models.Model):
 
     def __str__(self):
         return f"{self.station} -> {self.db_alias} ({self.state})"
+
+
+class ReviewRoute(models.Model):
+    """Persisted review-database routing state, stored in the control database.
+
+    One row per station that has review enabled.  ``db_alias`` is the review
+    PostgreSQL database currently holding that station's review work; the row
+    is rewritten atomically with the review handover cut-over, so a restarted
+    service (or a new team using a fresh process) keeps resolving every
+    station's work -- including credentials issued before the handover -- on
+    the new review database once the old one is gone.
+    """
+
+    station = models.CharField(max_length=64, primary_key=True)
+    db_alias = models.CharField(max_length=64)
+    source_alias = models.CharField(max_length=64, blank=True, default="")
+    state = models.CharField(max_length=32, default="normal", db_index=True)
+    safe_to_shutdown = models.BooleanField(default=False)
+    started_at = models.DateTimeField(blank=True, null=True)
+    cutover_at = models.DateTimeField(blank=True, null=True)
+    safe_to_shutdown_at = models.DateTimeField(blank=True, null=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "calibration"
+
+    def __str__(self):
+        return f"review {self.station} -> {self.db_alias} ({self.state})"
+
+
+class ReviewConfig(models.Model):
+    """Per-station enablement of the review workflow, stored in the review DB.
+
+    ``start_after`` is the station-local revision number the review starts
+    *after*: every successful group submission with a station-local number
+    strictly greater than it creates one piece of review work.  An empty
+    station is enabled with ``0`` so its first revision is reviewed.
+    """
+
+    station = models.CharField(max_length=64, primary_key=True)
+    start_after = models.BigIntegerField(default=0)
+    enabled_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        app_label = "calibration"
+
+    def __str__(self):
+        return f"review config {self.station} after {self.start_after}"
+
+
+class ReviewItem(models.Model):
+    """One piece of review work: exactly one successful calibration group.
+
+    The identity is the pair ``(station, number)`` -- the station name and the
+    station-local revision number the group was confirmed with.  Two stations
+    may use the same number; their rows never merge because ``station`` is part
+    of the unique key and every lookup is station-scoped.
+
+    The whole group (devices, values at confirmation time and the original
+    comment) is frozen into ``snapshot`` at creation.  A claim therefore
+    returns the group *as it was submitted*, never a device's current value,
+    and the snapshot survives both station-database handovers and the review
+    database handover without any join back to the calibration databases.
+
+    ``token`` is the credential issued to the one successful claimant.  It is
+    copied verbatim by the review handover, so a token issued by the old team
+    stays valid on the new review database after the old one is stopped, and
+    its item can never be re-claimed.
+    """
+
+    STATE_PENDING = "pending"
+    STATE_CLAIMED = "claimed"
+    STATE_CLOSED = "closed"
+    STATE_CHOICES = (
+        (STATE_PENDING, "pending"),
+        (STATE_CLAIMED, "claimed"),
+        (STATE_CLOSED, "closed"),
+    )
+
+    station = models.CharField(max_length=64, db_index=True)
+    number = models.BigIntegerField()
+    state = models.CharField(max_length=16, choices=STATE_CHOICES, default=STATE_PENDING, db_index=True)
+    comment = models.TextField(blank=True, default="")
+    snapshot = models.JSONField(default=dict)
+    token = models.CharField(max_length=64, blank=True, default="", db_index=True)
+    claimed_at = models.DateTimeField(blank=True, null=True)
+    created_at = models.DateTimeField(auto_now_add=True, db_index=True)
+
+    class Meta:
+        app_label = "calibration"
+        ordering = ("station", "number")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("station", "number"),
+                name="calibration_reviewitem_station_number_uniq",
+            ),
+        ]
+        indexes = [
+            models.Index(fields=("station", "state"), name="cal_review_st_state"),
+        ]
+
+    def as_dict(self):
+        payload = {
+            "station": self.station,
+            "revision": self.number,
+            "state": self.state,
+            "comment": self.comment,
+            "devices": list(self.snapshot.get("devices", [])),
+            "created_at": self.created_at.isoformat() if self.created_at else None,
+        }
+        if self.claimed_at is not None:
+            payload["claimed_at"] = self.claimed_at.isoformat()
+        return payload
+
+    def __str__(self):
+        return f"review {self.station} revision {self.number} ({self.state})"
+
+
+class ReviewOutcome(models.Model):
+    """The immutable conclusion of one closed piece of review work.
+
+    Written in the same transaction as the item's transition to ``closed``.
+    The unique ``(station, number)`` constraint together with the request
+    comparison makes a re-sent conclusion idempotent: the same token with the
+    same verdict and remark returns the original result and never inserts a
+    second row or changes the verdict.
+    """
+
+    VERDICT_APPROVED = "approved"
+    VERDICT_RETURNED = "returned"
+    VERDICT_CHOICES = (
+        (VERDICT_APPROVED, "approved"),
+        (VERDICT_RETURNED, "returned"),
+    )
+
+    station = models.CharField(max_length=64, db_index=True)
+    number = models.BigIntegerField()
+    verdict = models.CharField(max_length=16, choices=VERDICT_CHOICES)
+    remark = models.TextField(blank=True, default="")
+    token = models.CharField(max_length=64, db_index=True)
+    item = models.ForeignKey(
+        ReviewItem,
+        on_delete=models.CASCADE,
+        related_name="outcomes",
+    )
+    closed_at = models.DateTimeField(db_index=True)
+
+    class Meta:
+        app_label = "calibration"
+        ordering = ("station", "number")
+        constraints = [
+            models.UniqueConstraint(
+                fields=("station", "number"),
+                name="calibration_reviewoutcome_station_number_uniq",
+            ),
+        ]
+
+    def as_dict(self):
+        return {
+            "station": self.station,
+            "revision": self.number,
+            "state": ReviewItem.STATE_CLOSED,
+            "verdict": self.verdict,
+            "remark": self.remark,
+            "closed_at": self.closed_at.isoformat() if self.closed_at else None,
+        }
+
+    def __str__(self):
+        return f"review outcome {self.station} revision {self.number}: {self.verdict}"
 
 
 class Instrument(models.Model):

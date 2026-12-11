@@ -8,7 +8,16 @@ administrators a browsable view when the host project enables
 
 from django.contrib import admin
 
-from calibration.models import Device, Instrument, InstrumentEvent, InstrumentMove
+from calibration.models import (
+    Device,
+    Instrument,
+    InstrumentEvent,
+    InstrumentMove,
+    ReviewConfig,
+    ReviewItem,
+    ReviewOutcome,
+    ReviewRoute,
+)
 
 
 @admin.register(Instrument)
@@ -80,3 +89,55 @@ class DeviceAdmin(admin.ModelAdmin):
     list_display = ("station", "number", "serial", "value", "current_revision")
     list_filter = ("station",)
     search_fields = ("serial", "key")
+
+
+@admin.register(ReviewRoute)
+class ReviewRouteAdmin(admin.ModelAdmin):
+    list_display = ("station", "db_alias", "state", "safe_to_shutdown", "updated_at")
+    list_filter = ("state",)
+    search_fields = ("station",)
+
+
+@admin.register(ReviewConfig)
+class ReviewConfigAdmin(admin.ModelAdmin):
+    list_display = ("station", "start_after", "enabled_at", "updated_at")
+    search_fields = ("station",)
+
+
+@admin.register(ReviewItem)
+class ReviewItemAdmin(admin.ModelAdmin):
+    list_display = ("station", "number", "state", "claimed_at", "created_at")
+    list_filter = ("station", "state")
+    search_fields = ("station", "comment", "token")
+    readonly_fields = (
+        "station",
+        "number",
+        "state",
+        "comment",
+        "snapshot",
+        "token",
+        "claimed_at",
+        "created_at",
+    )
+
+    def has_add_permission(self, request):
+        return False
+
+
+@admin.register(ReviewOutcome)
+class ReviewOutcomeAdmin(admin.ModelAdmin):
+    list_display = ("station", "number", "verdict", "closed_at")
+    list_filter = ("station", "verdict")
+    search_fields = ("station", "remark", "token")
+    readonly_fields = (
+        "station",
+        "number",
+        "verdict",
+        "remark",
+        "token",
+        "item",
+        "closed_at",
+    )
+
+    def has_add_permission(self, request):
+        return False

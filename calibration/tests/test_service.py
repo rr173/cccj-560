@@ -8,6 +8,7 @@ variables to run the same suite against PostgreSQL.
 import threading
 
 from django.core.management import call_command
+from django.db import connections
 from django.test import TestCase, TransactionTestCase
 
 from calibration import routing, service
@@ -263,6 +264,9 @@ class ConcurrencyTests(TransactionTestCase):
                     numbers.append(service.commit("east", [(1, offset + i)]))
             except Exception as exc:  # pragma: no cover - diagnostic
                 errors.append(exc)
+            finally:
+                # Thread-local PostgreSQL sessions would block test-DB teardown.
+                connections.close_all()
 
         threads = [threading.Thread(target=worker, args=(100 * n,)) for n in range(1, 4)]
         for thread in threads:
@@ -282,6 +286,8 @@ class ConcurrencyTests(TransactionTestCase):
                 results.append(("restore", service.restore("east", 1, expected)))
             except service.RevisionConflict:
                 results.append(("conflict", None))
+            finally:
+                connections.close_all()
 
         threads = [threading.Thread(target=restore_worker) for _ in range(4)]
         for thread in threads:
@@ -311,6 +317,8 @@ class ConcurrencyTests(TransactionTestCase):
                         mismatches.append((station, revision, [d.value for d in state.devices], value))
             except Exception as exc:  # pragma: no cover - diagnostic
                 errors.append(exc)
+            finally:
+                connections.close_all()
 
         threads = [
             threading.Thread(target=worker, args=("east", 1, 100)),

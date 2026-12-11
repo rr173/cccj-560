@@ -364,3 +364,54 @@ class CalibrationClient:
 
     def finalize_handover(self, station, target):
         return self._post(f"api/handover/finalize/{station}/", {"target": target})
+
+    # -- review (re-check) workflow -------------------------------------
+    def enable_review(self, station, start_after=0, database=None):
+        """Enable review for a station, starting after ``start_after`` (0 = all)."""
+        body = {"station": station, "start_after": start_after}
+        if database is not None:
+            body["database"] = database
+        return self._post("api/reviews/enable/", body)
+
+    def pending_reviews(self, station=None):
+        """List pending review work for one station or both stations."""
+        path = "api/reviews/pending/"
+        if station is not None:
+            path += f"{station}/"
+        return self._get(path)
+
+    def review_item(self, station, revision):
+        """Fetch one review item, including a closed verdict if present."""
+        return self._get(f"api/reviews/{station}/{revision}/")
+
+    def claim_review(self, station, revision):
+        """Claim one pending item; returns the payload including ``token``."""
+        return self._post(f"api/reviews/{station}/{revision}/claim/", {})
+
+    def close_review(self, station, revision, token, verdict, remark=""):
+        """Submit ``approved``/``returned`` with a claim token.
+
+        Re-sending the same token with the same verdict and remark replays the
+        original conclusion (the response carries ``replayed: true``).
+        """
+        return self._post(
+            f"api/reviews/{station}/{revision}/close/",
+            {"token": token, "verdict": verdict, "remark": remark},
+        )
+
+    def review_status(self):
+        return self._get("api/reviews/status/")
+
+    def reload_review_routes(self):
+        return self._post("api/reviews/routes/reload/", {})
+
+    def review_handover(self, station, target):
+        """Move one station's review work to another review database."""
+        return self._post(
+            f"api/reviews/handover/start/{station}/", {"target": target}
+        )
+
+    def finalize_review_handover(self, station, target):
+        return self._post(
+            f"api/reviews/handover/finalize/{station}/", {"target": target}
+        )

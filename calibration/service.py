@@ -36,6 +36,7 @@ from reversion.models import Version
 from reversion.signals import post_revision_commit
 
 from calibration import routing
+from calibration import review
 from calibration.routing import control_db
 from calibration.models import (
     Device,
@@ -428,6 +429,10 @@ def commit(station, updates, comment=""):
                 },
                 comment,
             )
+    # The calibration is durably committed.  Record the review item (if the
+    # workflow is enabled) outside the station transaction so the review
+    # database can never hold up or roll back an acknowledged calibration.
+    review.record_revision(station, station_revision.number)
     return station_revision.number
 
 
@@ -459,6 +464,7 @@ def register_devices(station, devices, comment="Device registration."):
                 {device_number: (value, None) for device_number, value in missing.items()},
                 comment,
             )
+        review.record_revision(station, station_revision.number)
     return station_revision.number
 
 
@@ -496,6 +502,7 @@ def import_initial(station, devices, comment="Initial calibration import."):
                 {device_number: (value, None) for device_number, value in changes.items()},
                 comment,
             )
+        review.record_revision(station, station_revision.number)
     return station_revision.number
 
 
@@ -585,6 +592,7 @@ def restore(station, revision, expected_revisions, comment=""):
                 {number: (value, devices.get(number)) for number, value in historical.items()},
                 comment or f"Restore of revision {revision}",
             )
+        review.record_revision(station, new_number)
         return new_number
 
 
@@ -720,6 +728,12 @@ def status():
             "devices": device_count,
             "state": routing.route_state(station),
         }
+    # Review (re-check) data plane summary; review uses its own databases, so a
+    # review outage must not make the calibration status call fail.
+    try:
+        report["review"] = review.review_status()
+    except Exception as exc:  # pragma: no cover - review plane unreachable
+        report["review"] = {"enabled": {}, "errors": {"review": str(exc)}}
     return report
 
 

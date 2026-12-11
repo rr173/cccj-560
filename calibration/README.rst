@@ -223,6 +223,92 @@ concurrent route reloads, exact-once verification of all three instruments)
 is implemented in ``demo/instrument_acceptance.py`` and is covered by
 ``calibration/tests/test_instruments.py`` (SQLite and PostgreSQL).
 
+Review (re-check) workflow
+--------------------------
+
+Quality reviewers re-check confirmed calibration groups without coupling
+their data to the station databases.  Review is enabled per station at a
+"start after this station-local revision" boundary (``0`` covers every
+revision, including on an empty station)::
+
+    POST /calibration/api/reviews/enable/
+    {"station": "east", "start_after": 0, "database": "review_old"}
+
+Afterwards every *successful* group submission creates exactly one review
+item, identified by the pair ``(station, station-local revision number)``.
+A group submission is one item, never one per device, and the item freezes
+the whole group (devices, the values at confirmation time and the original
+comment) in its snapshot: a claim returns the group as it was submitted,
+not a device's current value.  Failed submissions create nothing.  Revisions
+at or before the boundary never appear, and an item already recorded at a
+later enablement is never duplicated.
+
+Reviewer operations::
+
+    GET  /calibration/api/reviews/pending/             # both stations
+    GET  /calibration/api/reviews/pending/east/        # one station
+    POST /calibration/api/reviews/east/3/claim/        # -> {"token": "...", ...}
+    POST /calibration/api/reviews/east/3/close/
+         {"token": "...", "verdict": "approved", "remark": "..."}
+    GET  /calibration/api/reviews/east/3/              # item + closed verdict
+
+* Concurrent claims of the same item leave exactly one winner; the losers
+  get HTTP 409 ``review_conflict``.  Claimed and closed items leave the
+  pending list and the same item can never be re-claimed.
+* A claim does not expire; it stays claimable only by its token holder.
+* Closing without a valid token (or with another station's token) is
+  rejected with 403 ``invalid_token``; an unknown item is 404.
+* Re-sending the *same* token with the *same* verdict and remark returns the
+  original conclusion (``"replayed": true``) without adding an outcome row or
+  changing the verdict; a different verdict/remark against a closed item is
+  rejected with 409.  Verdicts are ``approved`` or ``returned``.
+* Two stations may hold the same station-local number with different
+  content; their items never merge and their tokens are not interchangeable.
+* The pending query reconciles first: revisions confirmed before the query
+  and never claimed during it cannot be missing.  Items changing during the
+  query are reported in the state they had when read.
+
+The review data lives in its own PostgreSQL databases (``ReviewConfig``,
+``ReviewItem``, ``ReviewOutcome``), separate from the two station
+calibration databases, which keep running untouched when the review
+database is replaced.  ``ReviewRoute`` rows in the control database persist
+the per-station routing.
+
+Replacing the review database (review handover)
+~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+
+While both stations keep accepting calibrations and reviewers keep
+working, an administrator moves one station's review work to a new
+PostgreSQL database::
+
+    POST /calibration/api/reviews/handover/start/east/
+    {"target": "review_new"}
+    POST /calibration/api/reviews/routes/reload/      # fresh-process style
+
+The procedure takes the per-station review fence (an advisory lock in the
+separate review lock space, so calibration writes never block), reconciles
+the source, copies every item with its state, token and frozen snapshot and
+every conclusion verbatim, back-fills calibrations confirmed during the
+window, verifies source and target, then publishes the durable route.  The
+report's ``safe_to_shutdown`` is the signal that the old review database may
+be stopped.  After it is stopped:
+
+* credentials issued before the handover still settle their items on the
+  new database (tokens are copied, not reissued);
+* a claimed item can never be re-claimed by the new team;
+* a pre-handover conclusion can be re-sent and returns the original result;
+* ``GET`` by the original ``(station, revision)`` finds the same pending,
+  claimed or closed state.
+
+The end-to-end scenario (same-numbered different-content sheets per
+station, one old-team claim held across the cut, continuous station writers
+and quality client, physical stop of the old review PostgreSQL server,
+post-shutdown token settlement and reconciliation) is implemented in
+``demo/review_acceptance.py``; unit/HTTP/PostgreSQL coverage lives in
+``calibration/tests/test_review.py``.  Management equivalents are
+``calibration_review``, ``calibration_review_handover`` and
+``calibration_review_reload_routes``.
+
 Patrol inspection verification
 ------------------------------
 

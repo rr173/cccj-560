@@ -49,6 +49,9 @@ class PostgresHandoverTests(TransactionTestCase):
     def tearDown(self):
         routing.clear_overrides()
         routing.invalidate_cache()
+        # Worker threads keep thread-local PostgreSQL sessions; close them so
+        # the test runner can drop the test databases on teardown.
+        connections.close_all()
         super().tearDown()
 
     def test_handover_under_concurrent_writes_loses_nothing(self):
@@ -61,20 +64,23 @@ class PostgresHandoverTests(TransactionTestCase):
 
         def writer():
             index = 0
-            while not stop.is_set():
-                index += 1
-                try:
-                    number = service.commit("east", {1: index, 2: index})
-                    # Record what this submission actually stored: a restore
-                    # from another worker may legitimately write afterwards.
-                    state = service.read_revision("east", number)
-                    values = {d.number: d.value for d in state.devices}
-                    with lock:
-                        written.append((number, values))
-                except Exception as exc:  # noqa: BLE001 - diagnostic
-                    with lock:
-                        errors.append(exc)
-                    return
+            try:
+                while not stop.is_set():
+                    index += 1
+                    try:
+                        number = service.commit("east", {1: index, 2: index})
+                        # Record what this submission actually stored: a restore
+                        # from another worker may legitimately write afterwards.
+                        state = service.read_revision("east", number)
+                        values = {d.number: d.value for d in state.devices}
+                        with lock:
+                            written.append((number, values))
+                    except Exception as exc:  # noqa: BLE001 - diagnostic
+                        with lock:
+                            errors.append(exc)
+                        return
+            finally:
+                connections.close_all()
 
         threads = [threading.Thread(target=writer) for _ in range(3)]
         for thread in threads:

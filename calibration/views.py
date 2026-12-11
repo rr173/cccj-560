@@ -39,6 +39,19 @@ Routes (all under the mount point, default ``/calibration/``):
 
 ``GET  status/`` / ``POST routes/reload/`` / ``POST handover/...``
     Administrative endpoints used during the east -> west handover.
+
+Review (re-check) workflow (all JSON):
+
+``POST reviews/enable/``             body ``{"station", "start_after", "database"?}``
+``GET  reviews/pending/``            pending work across both stations
+``GET  reviews/pending/<station>/``  one station's pending work
+``POST reviews/<station>/<number>/claim/``  claim one item, returns its token
+``POST reviews/<station>/<number>/close/``  body ``{"token", "verdict", "remark"}``
+``GET  reviews/<station>/<number>/`` item detail, including a closed verdict
+``GET  reviews/status/``             review operational summary
+``POST reviews/routes/reload/``      reload review routing from durable storage
+``POST reviews/handover/start/<station>/``    body ``{"target"}``
+``POST reviews/handover/finalize/<station>/`` body ``{"target"}``
 """
 
 import base64
@@ -53,6 +66,9 @@ from django.views.decorators.http import require_http_methods
 
 from calibration import inspection
 from calibration import instruments
+from calibration import review
+from calibration import review_handover
+from calibration import review_routing
 from calibration import service
 from calibration import routing
 
@@ -146,6 +162,22 @@ def _call(func, *args, **kwargs):
     except service.UnknownRevision as exc:
         raise _json_error(404, "unknown_revision", str(exc)) from None
     except (service.InvalidRestoreRequest, service.InvalidValue) as exc:
+        raise _json_error(400, "invalid_request", str(exc)) from None
+
+
+def _call_review(func, *args, **kwargs):
+    """Translate review workflow exceptions into HTTP errors."""
+    try:
+        return func(*args, **kwargs)
+    except review.ReviewConflict as exc:
+        raise _json_error(409, "review_conflict", str(exc)) from None
+    except review.InvalidReviewToken as exc:
+        raise _json_error(403, "invalid_token", str(exc)) from None
+    except review.UnknownReviewItem as exc:
+        raise _json_error(404, "unknown_review_item", str(exc)) from None
+    except review.ReviewNotEnabled as exc:
+        raise _json_error(404, "review_not_enabled", str(exc)) from None
+    except (review.ReviewAlreadyEnabled, review.InvalidReviewRequest) as exc:
         raise _json_error(400, "invalid_request", str(exc)) from None
 
 
@@ -625,6 +657,12 @@ def _dispatch(request, parts, method):
             raise _json_error(409, "handover_failed", str(exc)) from None
         return JsonResponse(payload)
 
+    # ------------------------------------------------------------------
+    # Review (re-check) workflow and its own database handover.
+    # ------------------------------------------------------------------
+    if head == "reviews":
+        return _dispatch_reviews(request, parts, method)
+
     if head in ("instruments", "instrument"):
         return _dispatch_instruments(request, ["instruments"] + parts[1:], method)
 
@@ -757,6 +795,112 @@ def _dispatch(request, parts, method):
             return JsonResponse(_call(service.read_expected_current, station, revision))
 
     raise _json_error(404, "not_found", "Unknown calibration endpoint")
+
+
+def _dispatch_reviews(request, parts, method):
+    """Dispatch the review (re-check) workflow API.
+
+    Shapes (all under the API mount point):
+
+    ``POST reviews/enable/``             body {"station", "start_after", "database"?}
+    ``GET  reviews/pending/``            both stations' pending work
+    ``GET  reviews/pending/<station>/``  one station's pending work
+    ``GET  reviews/<station>/<number>/`` item detail, including a closed verdict
+    ``POST reviews/<station>/<number>/claim/``   claim, returns the token
+    ``POST reviews/<station>/<number>/close/``   body {"token", "verdict", "remark"?}
+    ``GET  reviews/status/``             review operational summary
+    ``POST reviews/routes/reload/``      reload review routing from durable storage
+    ``POST reviews/handover/start/<station>/``    body {"target"}
+    ``POST reviews/handover/finalize/<station>/`` body {"target"}
+    """
+    # POST reviews/enable/
+    if len(parts) == 2 and parts[1] == "enable":
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        body = _decode(request)
+        station = body.get("station")
+        start_after = body.get("start_after", body.get("start", 0))
+        return JsonResponse(
+            _call_review(
+                review.enable_review,
+                station,
+                start_after,
+                body.get("database") or None,
+            ),
+            status=201,
+        )
+
+    # GET reviews/status/
+    if len(parts) == 2 and parts[1] == "status":
+        if method not in ("GET", "HEAD"):
+            raise _json_error(405, "method_not_allowed", "Use GET")
+        return JsonResponse(review.review_status())
+
+    # POST reviews/routes/reload/
+    if len(parts) == 3 and parts[1] == "routes" and parts[2] == "reload":
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        report = review_routing.reload_review_routes()
+        report["ready"] = review_routing.review_readiness()["ready"]
+        return JsonResponse(report, status=200 if report["ready"] else 503)
+
+    # POST reviews/handover/(start|finalize)/<station>/
+    if len(parts) >= 4 and parts[1] == "handover" and parts[2] in ("start", "finalize"):
+        if method != "POST":
+            raise _json_error(405, "method_not_allowed", "Use POST")
+        body = _decode(request)
+        station = parts[3]
+        target = body.get("target")
+        try:
+            if parts[2] == "start":
+                payload = review_handover.start_review_handover(station, target)
+            else:
+                payload = review_handover.finalize_review_handover(station, target)
+        except review_handover.ReviewHandoverError as exc:
+            raise _json_error(409, "review_handover_failed", str(exc)) from None
+        return JsonResponse(payload)
+
+    # GET reviews/pending/ or reviews/pending/<station>/
+    if len(parts) in (2, 3) and parts[1] == "pending":
+        if method not in ("GET", "HEAD"):
+            raise _json_error(405, "method_not_allowed", "Use GET")
+        station = parts[2] if len(parts) == 3 else None
+        return JsonResponse(_call_review(review.list_pending, station))
+
+    # Station-scoped item paths: reviews/<station>/<number>[/claim|/close]/
+    if len(parts) >= 4:
+        station = parts[1]
+        try:
+            number = int(parts[2])
+        except ValueError:
+            raise _json_error(400, "invalid_request", "Revision number must be an integer") from None
+        action = parts[3]
+        if action == "claim" and len(parts) == 4:
+            if method != "POST":
+                raise _json_error(405, "method_not_allowed", "Use POST")
+            return JsonResponse(_call_review(review.claim, station, number), status=201)
+        if action == "close" and len(parts) == 4:
+            if method != "POST":
+                raise _json_error(405, "method_not_allowed", "Use POST")
+            body = _decode(request)
+            token = body.get("token") or body.get("credential")
+            verdict = body.get("verdict") or body.get("conclusion") or body.get("result")
+            remark = body.get("remark", body.get("comment", body.get("note", "")))
+            return JsonResponse(
+                _call_review(review.close, station, number, token, verdict, remark)
+            )
+        raise _json_error(404, "not_found", "Unknown review endpoint")
+
+    # GET reviews/<station>/<number>/
+    if len(parts) == 3 and method in ("GET", "HEAD"):
+        station = parts[1]
+        try:
+            number = int(parts[2])
+        except ValueError:
+            raise _json_error(400, "invalid_request", "Revision number must be an integer") from None
+        return JsonResponse(_call_review(review.get_item, station, number))
+
+    raise _json_error(404, "not_found", "Unknown review endpoint")
 
 
 @require_http_methods(["GET", "HEAD"])

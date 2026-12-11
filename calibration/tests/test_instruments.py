@@ -33,6 +33,11 @@ class InstrumentTestCase(TestCase):
     def tearDown(self):
         routing.clear_overrides()
         routing.invalidate_cache()
+        # Worker threads keep thread-local PostgreSQL sessions; close them so
+        # the test runner can drop the test databases on teardown.
+        from django.db import connections
+
+        connections.close_all()
         super().tearDown()
 
     def seed(self, station="east", devices=((7, 100),)):
@@ -501,6 +506,11 @@ class TransferConcurrencyTests(TransactionTestCase):
     def tearDown(self):
         routing.clear_overrides()
         routing.invalidate_cache()
+        # Worker threads keep thread-local PostgreSQL sessions; close them so
+        # the test runner can drop the test databases on teardown.
+        from django.db import connections
+
+        connections.close_all()
         super().tearDown()
 
     def test_writers_succeed_through_transfer_and_reload(self):
@@ -511,42 +521,57 @@ class TransferConcurrencyTests(TransactionTestCase):
 
         def write_a():
             i = 0
-            while not stop.is_set():
-                i += 1
-                try:
-                    hint = {"station": "east", "device": 7} if i % 3 == 0 else None
-                    result = instruments.commit_instrument(
-                        "SN-A", 2000 + i, f"A concurrency {i}", hint=hint
-                    )
-                    with lock:
-                        confirmed["SN-A"].append(result.as_dict())
-                except Exception as exc:  # noqa: BLE001
-                    with lock:
-                        errors.append(("A", type(exc).__name__, str(exc)))
-                    return
+            try:
+                while not stop.is_set():
+                    i += 1
+                    try:
+                        hint = {"station": "east", "device": 7} if i % 3 == 0 else None
+                        result = instruments.commit_instrument(
+                            "SN-A", 2000 + i, f"A concurrency {i}", hint=hint
+                        )
+                        with lock:
+                            confirmed["SN-A"].append(result.as_dict())
+                    except Exception as exc:  # noqa: BLE001
+                        with lock:
+                            errors.append(("A", type(exc).__name__, str(exc)))
+                        return
+            finally:
+                from django.db import connections as _connections
+
+                _connections.close_all()
 
         def write_b():
             i = 0
-            while not stop.is_set():
-                i += 1
-                try:
-                    result = instruments.commit_instrument("SN-B", 9000 + i, f"B concurrency {i}")
-                    with lock:
-                        confirmed["SN-B"].append(result.as_dict())
-                except Exception as exc:  # noqa: BLE001
-                    with lock:
-                        errors.append(("B", type(exc).__name__, str(exc)))
-                    return
+            try:
+                while not stop.is_set():
+                    i += 1
+                    try:
+                        result = instruments.commit_instrument("SN-B", 9000 + i, f"B concurrency {i}")
+                        with lock:
+                            confirmed["SN-B"].append(result.as_dict())
+                    except Exception as exc:  # noqa: BLE001
+                        with lock:
+                            errors.append(("B", type(exc).__name__, str(exc)))
+                        return
+            finally:
+                from django.db import connections as _connections
+
+                _connections.close_all()
 
         def reload_routes():
-            for _ in range(20):
-                if stop.is_set():
-                    return
-                try:
-                    routing.reload_routes(verify=False)
-                except Exception as exc:  # noqa: BLE001
-                    errors.append(("reload", type(exc).__name__, str(exc)))
-                time.sleep(0.01)
+            try:
+                for _ in range(20):
+                    if stop.is_set():
+                        return
+                    try:
+                        routing.reload_routes(verify=False)
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append(("reload", type(exc).__name__, str(exc)))
+                    time.sleep(0.01)
+            finally:
+                from django.db import connections as _connections
+
+                _connections.close_all()
 
         threads = [
             threading.Thread(target=write_a, daemon=True),
